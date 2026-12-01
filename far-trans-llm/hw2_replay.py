@@ -1,4 +1,4 @@
-"""Prepare the frozen HW2 Encoder inputs or replay saved Qwen responses locally."""
+"""Prepare frozen Encoder inputs or score saved Qwen responses for HW2 and HW3."""
 
 import argparse
 import csv
@@ -31,6 +31,15 @@ REFERENCE_HASHES = {
 }
 ASSET_FIELDS = ("assetName", "assetCategory", "assetSubCategory", "sector", "industry", "marketID")
 CONTROLS = ("original_text_cbf", "template_text_cbf")
+QWEN_ONLY = "qwen_only_cbf"
+PUBLISHED_COURSE_ENCODER = {
+    "label": "Published course Encoder reference",
+    "source": "https://github.com/dryjins/RecSys-LLMs/blob/main/project/far-trans-llm/HW2_RESULTS.md",
+    "users": 100,
+    "nonempty_truth_users": 11,
+    "ndcg_at_10": 0.0254,
+    "ndcg_at_10_nonempty": 0.2306,
+}
 BOOTSTRAP_DRAWS = 100_000
 BOOTSTRAP_SEED = 42
 
@@ -172,14 +181,26 @@ def replay_views(documents, export):
     return qwen, templates, failures
 
 
-def ranking_comparison(predictions, truth):
+def add_qwen_only(starter, predictions, contexts, history, paraphrase_vectors, pop):
+    fallback_users = []
+    for uid, context in contexts.items():
+        scores = encoder.history_scores(history.get(uid, {}), paraphrase_vectors)
+        if not any(scores.values()):
+            scores = pop
+            fallback_users.append(uid)
+        eligible_scores = {isin: scores.get(isin, 0.0) for isin in context["eligible_asset_ids"]}
+        predictions[uid][QWEN_ONLY] = starter.order(eligible_scores)[:10]
+    return fallback_users
+
+
+def ranking_comparison(predictions, truth, control="template_text_cbf"):
     counts = Counter()
     for uid, methods in predictions.items():
-        qwen, template = methods["llmrec_encoder"], methods["template_text_cbf"]
-        if qwen != template:
+        two_view, comparison = methods["llmrec_encoder"], methods[control]
+        if two_view != comparison:
             counts["different_ordered_top_10"] += 1
             counts["different_ordered_nonempty_truth"] += bool(truth.get(uid))
-            if set(qwen) != set(template):
+            if set(two_view) != set(comparison):
                 counts["different_top_10_membership"] += 1
                 counts["different_membership_nonempty_truth"] += bool(truth.get(uid))
             else:
@@ -207,13 +228,13 @@ def percentile(sorted_values, probability):
     return sorted_values[low] + (position - low) * (sorted_values[high] - sorted_values[low])
 
 
-def paired_bootstrap(records, users):
+def paired_bootstrap(records, users, controls=CONTROLS):
     scores = {(row["user_id"], row["method"]): row["ndcg_at_10"] for row in records}
     deltas = [[scores[uid, "llmrec_encoder"] - scores[uid, method] for uid in users]
-              for method in CONTROLS]
+              for method in controls]
     size = len(users)
     rng = mulberry32(BOOTSTRAP_SEED)
-    means = [[], []]
+    means = [[] for _ in controls]
     for _ in range(BOOTSTRAP_DRAWS):
         indices = [int(next(rng) * size) for _ in users]
         for draws, differences in zip(means, deltas):
@@ -222,7 +243,7 @@ def paired_bootstrap(records, users):
                 total += differences[index]
             draws.append(total / size)
     results = {}
-    for method, differences, draws in zip(CONTROLS, deltas, means):
+    for method, differences, draws in zip(controls, deltas, means):
         draws.sort()
         results[method] = {
             "mean_qwen_minus_control": sum(differences) / size,
@@ -240,8 +261,46 @@ def paired_bootstrap(records, users):
     }
 
 
+def hw3_failure_analysis(predictions, truth, records, export, fallback_users):
+    scores = {(row["user_id"], row["method"]): row["ndcg_at_10"] for row in records}
+    nonempty_users = {}
+    for uid, methods in predictions.items():
+        relevant = sorted(truth.get(uid, ()))
+        if relevant:
+            comparisons = {}
+            for method in ("llmrec_encoder", *CONTROLS, QWEN_ONLY):
+                ranks = {isin: rank for rank, isin in enumerate(methods[method], 1)}
+                comparisons[method] = {
+                    "relevant_asset_ranks": {isin: ranks.get(isin) for isin in relevant},
+                    "ndcg_at_10": scores[uid, method],
+                }
+            nonempty_users[uid] = comparisons
+
+    audit = export["audit"]
+    failures = export["failures"]
+    return {
+        "asset_coverage": {
+            "eligible_assets": len(audit),
+            "assets_with_response": len(export["responses"]),
+            "accepted_pairs": sum(row["accepted_pair"] for row in audit.values()),
+            "skipped_prompt_asset_ids": [isin for isin, row in audit.items()
+                                         if row["actual_word_count"] is None],
+            "rejected_response_asset_ids": [row["asset_id"] for row in failures
+                                            if row["response"] is not None],
+            "response_repairs": 0,
+            "canonical_fallback_assets": len(failures),
+            "canonical_fallbacks_by_reason": dict(Counter(row["reason"] for row in failures)),
+            "exact_text_duplicates": sum(row["exact_text_duplicate"] is True for row in audit.values()),
+            "identical_tfidf_token_counts": sum(row["identical_tfidf_token_counts"] is True
+                                                for row in audit.values()),
+        },
+        "qwen_only_popularity_fallback_users": fallback_users,
+        "nonempty_user_cases": nonempty_users,
+    }
+
+
 def score(args, bundle, protocol, cli):
-    _, assets, history, truth, contexts, _, _, pop, manifest = bundle
+    starter, assets, history, truth, contexts, _, _, pop, manifest = bundle
     start = perf_counter()
     spec = read_json(cli.asset_inputs)
     expected_spec = asset_inputs(assets, protocol)
@@ -265,37 +324,62 @@ def score(args, bundle, protocol, cli):
 
     start = perf_counter()
     original = encoder.tfidf(documents)
-    predictions = encoder.predict(
-        contexts, history, original,
-        encoder.combine_views(original, encoder.tfidf(qwen)), pop,
-        template=encoder.combine_views(original, encoder.tfidf(templates)),
-    )
-    ranking_seconds = perf_counter() - start
+    paraphrase_vectors = encoder.tfidf(qwen)
+    combined = encoder.combine_views(original, paraphrase_vectors)
+    template = encoder.combine_views(original, encoder.tfidf(templates))
+    ranking_started = perf_counter()
+    predictions = encoder.predict(contexts, history, original, combined, pop, template=template)
+    controls = CONTROLS
+    if cli.hw3:
+        fallback_users = add_qwen_only(starter, predictions, contexts, history, paraphrase_vectors, pop)
+        controls = (*CONTROLS, QWEN_ONLY)
+    ranking_finished = perf_counter()
+
     args.output_dir.mkdir(parents=True)
-    save_results(args, bundle, predictions, failures, "encoder_v3", {
+    metadata = {
         "starter_protocol_hash": PROTOCOL_HASH, "starter_reference_sha256": REFERENCE_HASHES,
         "asset_input_sha256": sha256(cli.asset_inputs), "generation_export_sha256": sha256(cli.generation_export),
         "frozen_source_sha256": FROZEN_SOURCES, "generation_summary": export["summary"],
         "colab_runtime": runtime, "local_verify_and_replay_seconds": replay_seconds,
-        "local_tfidf_and_ranking_seconds": ranking_seconds,
-    })
+        "local_tfidf_and_ranking_seconds": ranking_finished - start,
+    }
+    if cli.hw3:
+        metadata.update({
+            "local_git_head": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
+            "replay_source_sha256": sha256(Path(__file__)),
+            "model_setup_seconds_including_download": export["model_setup_seconds_including_download"],
+            "model_setup_peak_allocated_mib": export["model_setup_peak_allocated_mib"],
+            "local_feature_preparation_seconds": ranking_started - start,
+            "local_ranking_seconds": ranking_finished - ranking_started,
+        })
+    save_results(args, bundle, predictions, failures, "encoder_v3", metadata)
     require(read_rankings(args.output_dir / "predictions.csv", methods) == saved_ranks,
             "Scored starter rankings differ from the 4,000 saved positions")
     metrics = read_json(args.output_dir / "metrics.json")
-    require(len(metrics) == 7 and all(metrics[method] == row for method, row in methods.items()),
+    require(metrics.keys() == methods.keys() | {"llmrec_encoder", *controls}, "Unexpected scored methods")
+    require(all(metrics[method] == row for method, row in methods.items()),
             "Starter metrics did not reproduce")
     require(all(row["users"] == 100 and row["nonempty_truth_users"] == 11 for row in metrics.values()),
             "Scoring cohort differs from the reference")
+    records = read_json(args.output_dir / "per_user.json")
     checks = {
         "protocol_hash": PROTOCOL_HASH, "saved_baseline_rank_positions_verified": len(saved_ranks),
         "saved_cbf_ordering_used": True, "near_tie_absolute_tolerance": 1e-12,
         "fresh_cbf_differing_position_count": len(changed), "fresh_cbf_differing_positions": changed,
         "qwen_vs_template_rankings": ranking_comparison(predictions, truth),
-        "paired_bootstrap": paired_bootstrap(read_json(args.output_dir / "per_user.json"), manifest["users"]),
+        "paired_bootstrap": paired_bootstrap(records, manifest["users"], controls),
     }
+    if cli.hw3:
+        checks["two_view_vs_qwen_only_rankings"] = ranking_comparison(predictions, truth, QWEN_ONLY)
+        checks["failure_analysis"] = hw3_failure_analysis(predictions, truth, records, export, fallback_users)
+        checks["published_course_encoder_reference"] = PUBLISHED_COURSE_ENCODER
     write_json(args.output_dir / "replay_checks.json", checks)
     for method, row in metrics.items():
         print(f"{method:25s} {row['ndcg_at_10']:.4f} all / {row['ndcg_at_10_nonempty']:.4f} nonempty")
+    if cli.hw3:
+        published = PUBLISHED_COURSE_ENCODER
+        print(f"{published['label']}: {published['ndcg_at_10']:.4f} all / "
+              f"{published['ndcg_at_10_nonempty']:.4f} nonempty")
     print(f"Verified all {len(saved_ranks)} saved ranks. Fresh CBF near-ties: {len(changed)}.")
     print(json.dumps(checks["qwen_vs_template_rankings"], indent=2))
     print(json.dumps(checks["paired_bootstrap"], indent=2))
@@ -313,6 +397,7 @@ def main():
         if name == "score":
             command.add_argument("--asset-inputs", type=Path, required=True)
             command.add_argument("--generation-export", type=Path, required=True)
+            command.add_argument("--hw3", action="store_true", help="Include the Qwen-only ablation and HW3 diagnostics")
     cli = parser.parse_args()
     protocol = verify_reference(cli.starter_reference)
     if cli.command == "verify-reference":
