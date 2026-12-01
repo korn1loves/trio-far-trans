@@ -80,3 +80,64 @@ Run the prepared-artifact runtime check immediately after preparation if running
 | LLM weight selection Encoder | 0.0145 | 0.1320 |
 
 All four classical baselines matched the original June reference at full precision and by ordered predictions. The protocol hash was `50efd4aeb415ba6f0c66dd0793a7c2033cdc32a42b86b58eebbca3e81eaf3417`. Out of 35 real local generations, 6 were valid and 29 used the prescribed equal-mixture fallback. The all-user paired difference versus the deterministic control was −0.001683. The descriptive 95% paired bootstrap interval was [−0.015552, +0.011054]. The result refers to the frozen selector and fallback on this cohort. April tuning and additional fixed-weight ablations were outside the implementation.
+
+## HW3 constrained decoding
+
+The HW3 Encoder uses the same prompt and scorer as HW2. A token trie restricts greedy decoding to `{"alpha": 0.25}`, `{"alpha": 0.50}`, or `{"alpha": 0.75}`. At a branch, Qwen selects the next token by its logits among the allowed continuations. End-of-sequence tokens become available after a complete response. Preparation checks the three token paths against the pinned tokenizer, checks their separation from the chat prompt, and verifies that the HW2 protocol and all 35 prompt bytes match. The existing validator checks each generated response.
+
+### Reproduce the HW3 comparison
+
+Run from the HW3 repository root. Set the paths to the extracted CSVs, the classical-only starter reference, and the HW2 experiment directory. The HW2 directory must contain the deterministic `outputs/june-phase2` and free-decoding `outputs/june-phase3` runs, including their preparation files, the free-decoding checkpoint, and its evaluation. Use the same Python environment and local Hugging Face snapshot as the HW2 run. The comparison checks the saved device, dtype, platform, Python version, and dependency versions against the current run.
+
+```sh
+data=/absolute/path/to/FAR-Trans
+ref=/absolute/path/to/starter/outputs/baseline
+hw2=/absolute/path/to/hw2/experiments/sergei_hw2_encoder
+py="$hw2/.venv/bin/python"
+exp=experiments/sergei_hw2_encoder
+name=june-hw3-trie-repro
+out="$exp/outputs/$name"
+phase2="$hw2/outputs/june-phase2"
+phase3="$hw2/outputs/june-phase3"
+
+export HF_HOME="$hw2/.venv/hf"
+export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
+
+(cd "$exp" && shasum -c freeze.sha256)
+"$py" -B -m experiments.sergei_hw2_encoder.runtime prepare \
+  --run-name "$name" --data-dir "$data" --reference "$phase2" --compare-hw2 "$phase3"
+
+"$py" -B -m unittest discover -s starter -p 'test_*.py'
+ENCODER_RUN="$phase2" ENCODER_REFERENCE="$ref" ENCODER_PREPARED="$out" \
+  "$py" -B -m unittest experiments.sergei_hw2_encoder.test_encoder \
+    experiments.sergei_hw2_encoder.test_runtime
+
+"$py" -B -m experiments.sergei_hw2_encoder.runtime infer \
+  --run-name "$name" --device mps --dtype float16 --execute-inference --limit 3
+"$py" -B -m experiments.sergei_hw2_encoder.runtime infer \
+  --run-name "$name" --device mps --dtype float16 --execute-inference
+"$py" -B -m experiments.sergei_hw2_encoder.runtime status --run-name "$name"
+"$py" -B -m experiments.sergei_hw2_encoder.runtime evaluate \
+  --run-name "$name" --data-dir "$data" --reference "$ref" --phase2 "$phase2"
+"$py" -B -m experiments.sergei_hw2_encoder.hw3_compare \
+  "$out" "$data" "$ref" "$phase2" "$phase3"
+```
+
+Choose a fresh `name` for preparation and use it throughout the sequence. The second inference command reuses the three validated pilot responses and processes the remaining 32 requests. To resume an interrupted run, repeat that inference command with the same configuration. The 65 single-window profiles bypass Qwen and receive recommendations in the 100-user evaluation. The run writes the decoding paths to `manifest.json`, individual outputs to `responses.sqlite3`, and paired results and HW2-to-HW3 weight transitions to `comparison.json`.
+
+### HW3 development results
+
+| Method | nDCG@10, all 100 | nDCG@10, 11 with purchases | Paired Δ, trie minus comparator on all 100 |
+|---|---:|---:|---:|
+| Popularity | 0.0286 | 0.2599 | — |
+| CBF | 0.0201 | 0.1827 | — |
+| Latest buy | 0.0277 | 0.2520 | — |
+| Latest buy or sell | 0.0271 | 0.2464 | — |
+| Purchase-share rule | 0.0162 | 0.1473 | 0.0000 |
+| HW2 Qwen, free decoding | 0.0145 | 0.1320 | +0.0017 |
+| Fixed alpha = 0.50 | 0.0145 | 0.1320 | +0.0017 |
+| HW3 Qwen, trie decoding | 0.0162 | 0.1473 | — |
+
+All 35 trie responses passed validation with zero fallbacks. Qwen selected 0.25 for 32 profiles, 0.50 for three, and 0.75 for zero. All six previously valid free-decoding responses retained their weights. Of the 29 prior fallbacks, 28 changed to 0.25 and one retained 0.50. The trie and purchase-share rule tied on nDCG@10 for all 100 users, with five different ordered top-10 lists. Against each of the other controls, two users improved, one worsened, and 97 tied.
+
+The original HW3 run reused the pinned Qwen3-1.7B snapshot (`70d244cc86ccca08cf5af4e1e306ecf908b1ad5e`) on Apple M4 with 16 GB, MPS and float16. Recorded wall times were 4.38 s for preparation, 15.11 s for model loads, 36.75 s for generation, and 2.72 s for evaluation. The generation total covers saved responses across the pilot and resumed invocation. The wall time excludes interrupted work and idle gaps. The preparation and evaluation used the HW2 protocol hash shown above.

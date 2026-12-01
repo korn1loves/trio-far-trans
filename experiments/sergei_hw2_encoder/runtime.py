@@ -68,7 +68,7 @@ def validate_prompt(prompt, recent, older, assets, identifiers):
                 'Prompt differs from historical aggregates')
 
 
-def prepare(data_dir, reference, directory):
+def prepare(data_dir, reference, directory, hw2=None):
     started = perf_counter()
     protocol = run.read_json(reference / 'protocol.json')
     run.verify_protocol(protocol, protocol)
@@ -105,12 +105,46 @@ def prepare(data_dir, reference, directory):
                 'prompt_template_sha256': digest(encoder.PROMPT.read_bytes()),
                 'prompt_sha256': {case: digest(prompt) for case, prompt in prompts.items()},
                 'files': {name: digest(content) for name, content in files.items()}}
+    if hw2 is not None:
+        old_manifest, _, _, _ = load_preparation(hw2)
+        run.require(all(manifest[key] == old_manifest[key] for key in manifest),
+                    'HW2 preparation differs')
+        run.require((hw2 / 'prompts.json').read_bytes() == (files['prompts.json'] + '\n').encode(),
+                    'HW2 prompt bytes differ')
+        manifest['decoding'] = verify_trie(manifest['model_config'], prompts)
     directory.mkdir(parents=True, exist_ok=False)
     for name, contents in files.items():
         atomic_write(directory / name, contents + '\n')
     manifest['prepare_seconds'] = perf_counter() - started
     atomic_write(directory / 'manifest.json', serialize(manifest) + '\n')
     return manifest
+
+
+def verify_trie(config, prompts):
+    from transformers import AutoTokenizer, GenerationConfig
+
+    kwargs = {'revision': config['revision'], 'local_files_only': True}
+    location = qwen_backend.local_snapshot(config)
+    tokenizer = AutoTokenizer.from_pretrained(location, trust_remote_code=False, **kwargs)
+    generation = GenerationConfig.from_pretrained(location, **kwargs)
+    trie, paths = qwen_backend.alpha_trie(tokenizer, generation.eos_token_id,
+                                         config['max_new_tokens'])
+    eos = set(generation.eos_token_id)
+    leaves = set(paths)
+    for prefix, allowed in trie.items():
+        expected = eos if prefix in leaves else {
+            path[len(prefix)] for path in paths if path[:len(prefix)] == prefix}
+        run.require(set(allowed) == expected, 'Trie allows an unexpected continuation')
+    for prompt in prompts.values():
+        chat = tokenizer.apply_chat_template(
+            [{'role': 'user', 'content': prompt}], tokenize=False,
+            add_generation_prompt=True, enable_thinking=config['enable_thinking'])
+        ids = tokenizer.encode(chat, add_special_tokens=False)
+        for literal, path in zip(qwen_backend.ALPHA_JSON, paths):
+            run.require(tokenizer.encode(chat + literal, add_special_tokens=False)
+                        == ids + list(path), 'Prompt and response tokenize across the boundary')
+    return {'mode': 'alpha-trie', 'literals': list(qwen_backend.ALPHA_JSON),
+            'token_paths': [list(path) for path in paths], 'eos': sorted(eos)}
 
 
 def load_preparation(directory):
@@ -205,13 +239,13 @@ def records(db, prompts):
     return result
 
 
-def process_cases(db, prompts, generate):
+def process_cases(db, prompts, generate, selected=None):
     previous = records(db, prompts)
     pending = db.execute('SELECT case_id FROM in_flight WHERE id=1').fetchone()
     if pending:
         run.require(pending[0] in prompts and pending[0] not in previous,
                     'Unexpected in-flight case')
-    for case, prompt in prompts.items():
+    for case, prompt in (prompts if selected is None else selected).items():
         if case not in previous:
             with db:
                 db.execute('INSERT OR REPLACE INTO in_flight VALUES (1, ?)', (case,))
@@ -236,7 +270,7 @@ def preparation_fingerprint(manifest):
     return digest(serialize(manifest))
 
 
-def infer(directory, device, dtype, allow_download):
+def infer(directory, device, dtype, allow_download, limit=None):
     started = perf_counter()
     with exclusive(directory), closing(database(directory / 'responses.sqlite3')) as db:
         manifest, prompts, mapping, histories = load_preparation(directory)
@@ -248,15 +282,30 @@ def infer(directory, device, dtype, allow_download):
                                ('torch', 'transformers', 'huggingface-hub', 'tokenizers', 'safetensors')},
                   'runtime_sha256': {name: digest((ROOT / name).read_bytes())
                                      for name in ('runtime.py', 'qwen_backend.py')}}
+        decoding = manifest.get('decoding')
+        if decoding:
+            config['decoding'] = decoding
+        selected = dict(list(prompts.items())[:limit])
         bind_configuration(db, config)
         load_seconds = 0.0
         try:
-            if len(records(db, prompts)) < len(prompts):
+            if not set(selected).issubset(records(db, prompts)):
                 loading = perf_counter()
-                generate = qwen_backend.load(manifest['model_config'], device, dtype, allow_download)
+                options = {} if decoding is None else {
+                    'decoding': decoding['mode'], 'expected_paths': decoding['token_paths']}
+                generate = qwen_backend.load(manifest['model_config'], device, dtype, allow_download,
+                                             **options)
                 load_seconds = perf_counter() - loading
-                process_cases(db, prompts, generate)
+                process_cases(db, prompts, generate, selected)
             responses = records(db, prompts)
+            if limit is not None:
+                sample = [responses[case] for case in selected]
+                print(serialize([{key: row[key] for key in
+                                  ('raw_response', 'validation_status', 'parsed_alpha', 'fallback')}
+                                 for row in sample]))
+                run.require(all(row['validation_status'] == 'valid' for row in sample),
+                            'Pilot did not pass validation')
+                return
             exported = starter_responses(manifest['protocol_hash'], mapping, histories, responses)
             atomic_write(directory / 'llm_responses.jsonl',
                          ''.join(serialize(row) + '\n' for row in exported))
@@ -381,7 +430,10 @@ def main():
         if name in ('prepare', 'evaluate'):
             command.add_argument('--data-dir', type=Path, required=True)
             command.add_argument('--reference', type=Path, required=True)
+        if name == 'prepare':
+            command.add_argument('--compare-hw2', type=Path)
         if name == 'infer':
+            command.add_argument('--limit', type=int, choices=range(1, 36), metavar='1..35')
             command.add_argument('--device', choices=BACKENDS, required=True)
             command.add_argument('--dtype', choices=sorted(set.union(*BACKENDS.values())), required=True)
             command.add_argument('--execute-inference', action='store_true', required=True)
@@ -394,10 +446,10 @@ def main():
     directory = ROOT / 'outputs' / args.run_name
     try:
         if args.command == 'prepare':
-            result = prepare(args.data_dir, args.reference, directory)
+            result = prepare(args.data_dir, args.reference, directory, args.compare_hw2)
             print(serialize({key: result[key] for key in ('prepared', 'skipped', 'users')}))
         elif args.command == 'infer':
-            infer(directory, args.device, args.dtype, args.allow_download)
+            infer(directory, args.device, args.dtype, args.allow_download, args.limit)
         elif args.command == 'status':
             print(serialize(progress(directory)))
         else:
