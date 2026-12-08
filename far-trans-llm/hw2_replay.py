@@ -32,6 +32,7 @@ REFERENCE_HASHES = {
 ASSET_FIELDS = ("assetName", "assetCategory", "assetSubCategory", "sector", "industry", "marketID")
 CONTROLS = ("original_text_cbf", "template_text_cbf")
 QWEN_ONLY = "qwen_only_cbf"
+TEMPLATE_ONLY = "template_only_cbf"
 PUBLISHED_COURSE_ENCODER = {
     "label": "Published course Encoder reference",
     "source": "https://github.com/dryjins/RecSys-LLMs/blob/main/project/far-trans-llm/HW2_RESULTS.md",
@@ -181,16 +182,20 @@ def replay_views(documents, export):
     return qwen, templates, failures
 
 
-def add_qwen_only(starter, predictions, contexts, history, paraphrase_vectors, pop):
+def add_single_view(starter, predictions, contexts, history, vectors, pop, method):
     fallback_users = []
     for uid, context in contexts.items():
-        scores = encoder.history_scores(history.get(uid, {}), paraphrase_vectors)
+        scores = encoder.history_scores(history.get(uid, {}), vectors)
         if not any(scores.values()):
             scores = pop
             fallback_users.append(uid)
         eligible_scores = {isin: scores.get(isin, 0.0) for isin in context["eligible_asset_ids"]}
-        predictions[uid][QWEN_ONLY] = starter.order(eligible_scores)[:10]
+        predictions[uid][method] = starter.order(eligible_scores)[:10]
     return fallback_users
+
+
+def add_qwen_only(starter, predictions, contexts, history, paraphrase_vectors, pop):
+    return add_single_view(starter, predictions, contexts, history, paraphrase_vectors, pop, QWEN_ONLY)
 
 
 def ranking_comparison(predictions, truth, control="template_text_cbf"):
@@ -228,9 +233,9 @@ def percentile(sorted_values, probability):
     return sorted_values[low] + (position - low) * (sorted_values[high] - sorted_values[low])
 
 
-def paired_bootstrap(records, users, controls=CONTROLS):
+def paired_bootstrap(records, users, controls=CONTROLS, *, treatment="llmrec_encoder"):
     scores = {(row["user_id"], row["method"]): row["ndcg_at_10"] for row in records}
-    deltas = [[scores[uid, "llmrec_encoder"] - scores[uid, method] for uid in users]
+    deltas = [[scores[uid, treatment] - scores[uid, method] for uid in users]
               for method in controls]
     size = len(users)
     rng = mulberry32(BOOTSTRAP_SEED)
@@ -301,6 +306,8 @@ def hw3_failure_analysis(predictions, truth, records, export, fallback_users):
 
 def score(args, bundle, protocol, cli):
     starter, assets, history, truth, contexts, _, _, pop, manifest = bundle
+    template_only = getattr(cli, "template_only", False)
+    hw3 = cli.hw3 or template_only
     start = perf_counter()
     spec = read_json(cli.asset_inputs)
     expected_spec = asset_inputs(assets, protocol)
@@ -326,13 +333,18 @@ def score(args, bundle, protocol, cli):
     original = encoder.tfidf(documents)
     paraphrase_vectors = encoder.tfidf(qwen)
     combined = encoder.combine_views(original, paraphrase_vectors)
-    template = encoder.combine_views(original, encoder.tfidf(templates))
+    template_vectors = encoder.tfidf(templates)
+    template = encoder.combine_views(original, template_vectors)
     ranking_started = perf_counter()
     predictions = encoder.predict(contexts, history, original, combined, pop, template=template)
     controls = CONTROLS
-    if cli.hw3:
+    if hw3:
         fallback_users = add_qwen_only(starter, predictions, contexts, history, paraphrase_vectors, pop)
         controls = (*CONTROLS, QWEN_ONLY)
+    if template_only:
+        template_fallback_users = add_single_view(
+            starter, predictions, contexts, history, template_vectors, pop, TEMPLATE_ONLY,
+        )
     ranking_finished = perf_counter()
 
     args.output_dir.mkdir(parents=True)
@@ -343,7 +355,7 @@ def score(args, bundle, protocol, cli):
         "colab_runtime": runtime, "local_verify_and_replay_seconds": replay_seconds,
         "local_tfidf_and_ranking_seconds": ranking_finished - start,
     }
-    if cli.hw3:
+    if hw3:
         metadata.update({
             "local_git_head": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
             "replay_source_sha256": sha256(Path(__file__)),
@@ -356,7 +368,10 @@ def score(args, bundle, protocol, cli):
     require(read_rankings(args.output_dir / "predictions.csv", methods) == saved_ranks,
             "Scored starter rankings differ from the 4,000 saved positions")
     metrics = read_json(args.output_dir / "metrics.json")
-    require(metrics.keys() == methods.keys() | {"llmrec_encoder", *controls}, "Unexpected scored methods")
+    expected_methods = methods.keys() | {"llmrec_encoder", *controls}
+    if template_only:
+        expected_methods.add(TEMPLATE_ONLY)
+    require(metrics.keys() == expected_methods, "Unexpected scored methods")
     require(all(metrics[method] == row for method, row in methods.items()),
             "Starter metrics did not reproduce")
     require(all(row["users"] == 100 and row["nonempty_truth_users"] == 11 for row in metrics.values()),
@@ -369,20 +384,32 @@ def score(args, bundle, protocol, cli):
         "qwen_vs_template_rankings": ranking_comparison(predictions, truth),
         "paired_bootstrap": paired_bootstrap(records, manifest["users"], controls),
     }
-    if cli.hw3:
+    if hw3:
         checks["two_view_vs_qwen_only_rankings"] = ranking_comparison(predictions, truth, QWEN_ONLY)
         checks["failure_analysis"] = hw3_failure_analysis(predictions, truth, records, export, fallback_users)
         checks["published_course_encoder_reference"] = PUBLISHED_COURSE_ENCODER
     write_json(args.output_dir / "replay_checks.json", checks)
     for method, row in metrics.items():
         print(f"{method:25s} {row['ndcg_at_10']:.4f} all / {row['ndcg_at_10_nonempty']:.4f} nonempty")
-    if cli.hw3:
+    if hw3:
         published = PUBLISHED_COURSE_ENCODER
         print(f"{published['label']}: {published['ndcg_at_10']:.4f} all / "
               f"{published['ndcg_at_10_nonempty']:.4f} nonempty")
     print(f"Verified all {len(saved_ranks)} saved ranks. Fresh CBF near-ties: {len(changed)}.")
     print(json.dumps(checks["qwen_vs_template_rankings"], indent=2))
     print(json.dumps(checks["paired_bootstrap"], indent=2))
+    if template_only:
+        comparison = {
+            "metrics": {method: metrics[method] for method in (QWEN_ONLY, TEMPLATE_ONLY)},
+            "treatment_method": QWEN_ONLY,
+            "control_method": TEMPLATE_ONLY,
+            "paired_bootstrap": paired_bootstrap(records, manifest["users"], (TEMPLATE_ONLY,), treatment=QWEN_ONLY),
+            "popularity_fallback_users": {QWEN_ONLY: fallback_users, TEMPLATE_ONLY: template_fallback_users},
+        }
+        comparison_path = args.output_dir / "comparison.json"
+        write_json(comparison_path, comparison)
+        print(f"Qwen-only vs template-only comparison saved to {comparison_path}")
+        print(json.dumps(comparison["paired_bootstrap"], indent=2))
 
 
 def main():
@@ -398,6 +425,8 @@ def main():
             command.add_argument("--asset-inputs", type=Path, required=True)
             command.add_argument("--generation-export", type=Path, required=True)
             command.add_argument("--hw3", action="store_true", help="Include the Qwen-only ablation and HW3 diagnostics")
+            command.add_argument("--template-only", action="store_true",
+                                 help="Include template-only CBF and its paired comparison with Qwen-only (implies --hw3)")
     cli = parser.parse_args()
     protocol = verify_reference(cli.starter_reference)
     if cli.command == "verify-reference":
