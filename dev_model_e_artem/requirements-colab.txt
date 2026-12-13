@@ -1,0 +1,7 @@
+# Preserve existing Colab torch/CUDA. environment.setup rejects plans replacing them.
+# transformers>=4.51.0 is required by the pinned model; use the tested C Python API.
+transformers==4.57.6
+tokenizers==0.22.2
+huggingface-hub==0.36.2
+safetensors>=0.4.3,<1
+numpy>=1.26,<3
