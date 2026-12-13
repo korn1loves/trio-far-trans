@@ -11,13 +11,14 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import zipfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
 from ranker_artem import adapter as frozen, ranker, runtime as original
 from final_ranker_artem import checkpoints as cp, runtime as shared
-from . import bundle, data, environment, evaluate, runtime
+from . import bundle, data, environment, evaluate, runtime, generation, history
 
 
 def synthetic(count=3):
@@ -247,7 +248,7 @@ class PolicyTests(unittest.TestCase):
         self.assertIn('torch', report['differences_from_c'])
 
     def test_notebook_syntax_numbering_and_both_generation_gates(self):
-        notebook = original.read_json(Path(__file__).with_name('Colab_E.ipynb'))
+        notebook = original.read_json(Path(__file__).with_name('Colab_E_v2.ipynb'))
         code = {c['id']: ''.join(c['source']) for c in notebook['cells'] if c['cell_type'] == 'code'}
         self.assertEqual(set(code), {f'c{i}' for i in range(1, 13)})
         for name, value in code.items():
@@ -262,6 +263,27 @@ class PolicyTests(unittest.TestCase):
         result = subprocess.run([sys.executable, '-B', '-c', script], capture_output=True, text=True,
                                 cwd=runtime.ROOT, env=dict(os.environ, PYTHONDONTWRITEBYTECODE='1'))
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_v2_paths_and_existing_cache_are_explicit(self):
+        notebook = original.read_json(Path(__file__).with_name('Colab_E_v2.ipynb'))
+        code = {c['id']: ''.join(c['source']) for c in notebook['cells'] if c['cell_type'] == 'code'}
+        self.assertIn('/content/dev100_e_run_v2', code['c2'])
+        self.assertIn('dev100_e_checkpoints_v2', code['c2'])
+        self.assertIn('/content/drive/MyDrive/dev_model_e_artem/hf_e_cache', code['c2'])
+        self.assertIn('local_files_only=True', code['c5'])
+        self.assertEqual(runtime.spec()['experiment_revision'], generation.POLICY)
+
+    def test_historical_capture_preserves_raw_files_and_is_idempotent(self):
+        with tempfile.TemporaryDirectory(prefix='TEST_ONLY_E_HISTORY_') as directory:
+            root = Path(directory)
+            old = root / 'v1_run'
+            old.mkdir()
+            (old / 'smoke.json').write_bytes(b'TEST ONLY historical smoke')
+            before = (old / 'smoke.json').read_bytes()
+            report = history.capture_v1(old, root / 'missing_store', root / 'v1_evidence.zip')
+            self.assertTrue(report['crc_valid'])
+            self.assertEqual(history.capture_v1(old, root / 'missing_store', root / 'v1_evidence.zip'), report)
+            self.assertEqual((old / 'smoke.json').read_bytes(), before)
 
 
 class Batch(dict):
@@ -295,11 +317,16 @@ class BackendStubs(unittest.TestCase):
             model.is_loaded_in_4bit = model.is_loaded_in_8bit = False
             model.to.return_value = model.eval.return_value = model
             model.parameters.return_value = [SimpleNamespace(device=SimpleNamespace(type='cuda'), dtype='FP16', is_floating_point=lambda: True)]
-            model.generation_config = SimpleNamespace(eos_token_id=[151645, 151643])
-            model.generate.return_value = Output()
-            class GenerationConfig:
-                def __init__(self, **kwargs): self.values = kwargs
-                def to_dict(self): return self.values
+            from .test_generation import Config, RESOLVER
+            from types import MethodType
+            model.generation_config = Config(**config['native_generation_config'])
+            model._prepare_generation_config = MethodType(RESOLVER, model)
+            def real_generate_stub(**kwargs):
+                supplied = kwargs.pop('generation_config')
+                control = kwargs.pop('use_model_defaults')
+                model._prepare_generation_config(supplied, use_model_defaults=control, **kwargs)
+                return Output()
+            model.generate.side_effect = real_generate_stub
             torch = SimpleNamespace(__version__='TEST TORCH', float16='FP16', manual_seed=Mock(), inference_mode=lambda: nullcontext(),
                                     backends=SimpleNamespace(cudnn=SimpleNamespace(benchmark=True, deterministic=False)),
                                     version=SimpleNamespace(cuda='TEST CUDA'),
@@ -308,7 +335,7 @@ class BackendStubs(unittest.TestCase):
                                                          max_memory_allocated=lambda: 100, max_memory_reserved=lambda: 200,
                                                          get_device_properties=lambda i: SimpleNamespace(name='Tesla T4', total_memory=16000000000),
                                                          get_device_capability=lambda: (7, 5), empty_cache=Mock()))
-            transformers = SimpleNamespace(__version__='TEST TRANSFORMERS', AutoTokenizer=Mock(), AutoModelForCausalLM=Mock(), GenerationConfig=GenerationConfig)
+            transformers = SimpleNamespace(__version__='TEST TRANSFORMERS', AutoTokenizer=Mock(), AutoModelForCausalLM=Mock(), GenerationConfig=Config)
             transformers.AutoTokenizer.from_pretrained.return_value = tokenizer
             transformers.AutoModelForCausalLM.from_pretrained.return_value = model
             with patch.object(runtime, 'spec', return_value=config), patch.dict(sys.modules, {'torch': torch, 'transformers': transformers,
@@ -328,6 +355,10 @@ class BackendStubs(unittest.TestCase):
             self.assertEqual(backend.generation_config.to_dict()['bos_token_id'], 151643)
             self.assertFalse(backend.generation_config.to_dict()['do_sample'])
             self.assertEqual(response['peak_cuda_memory_reserved_bytes'], 200)
+            self.assertTrue(response['generation_resolution_verified'])
+            self.assertEqual(response['resolved_generation_mode'], 'greedy_search')
+            for key, value in generation.CALL_OVERRIDES.items():
+                self.assertEqual(model.generate.call_args.kwargs[key], value)
             model.generate.assert_called_once()
             self.assertEqual(tokenizer.apply_chat_template.call_count, 2)
             self.assertFalse(tokenizer.apply_chat_template.call_args.kwargs['enable_thinking'])
@@ -385,6 +416,19 @@ class ArchivedDevelopment(unittest.TestCase):
         changed['canonical_candidates.jsonl'] = b'\n'.join(reversed(changed['canonical_candidates.jsonl'].splitlines()))
         with self.assertRaises(ValueError):
             data.from_files(changed)
+
+    def test_c_completed_invocation_log_evidences_overrides_not_greedy(self):
+        with zipfile.ZipFile(Path.home() / 'Project/session3_inputs/Trio_Artem_Qwen3_results_COMPLETE.zip') as archive:
+            log = archive.read('gpu_inference.log').decode()
+            state = json.loads(archive.read('qwen_run/experiment_manifest.json'))
+            records = [json.loads(line) for line in archive.read('qwen_run/responses.jsonl').splitlines()]
+        warning = "{'do_sample': True, 'temperature': 0.6, 'top_p': 0.95, 'bos_token_id': 151643}"
+        self.assertEqual(log.count(warning), 2)
+        self.assertIn(warning, log.split('--- RESUMING QWEN EXPERIMENT ---')[1])
+        self.assertFalse(state['backend_metadata']['effective_generation_config']['do_sample'])
+        self.assertEqual(state['backend_metadata']['transformers_version'], '4.57.6')
+        self.assertEqual(len(records), 100)
+        self.assertTrue(all('resolved_generation_config' not in r['generation'] for r in records))
 
 
 if __name__ == '__main__':

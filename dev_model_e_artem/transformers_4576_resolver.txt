@@ -1,0 +1,110 @@
+# Copyright Hugging Face Inc. and the Transformers authors. Apache-2.0.
+# License: https://www.apache.org/licenses/LICENSE-2.0
+# Verbatim dedented method from transformers v4.57.6 generation/utils.py.
+# Function-only SHA-256: a6e4b5c2ff2f312eb8382546d08a4c0137c831fc3c970b930be9820943a4794d
+def _prepare_generation_config(
+    self,
+    generation_config: Optional[GenerationConfig],
+    use_model_defaults: Optional[bool] = None,
+    **kwargs: Any,
+) -> tuple[GenerationConfig, dict]:
+    """
+    Prepares the base generation config, then applies any generation configuration options from kwargs. This
+    function handles retrocompatibility with respect to configuration files.
+    """
+    # parameterization priority:
+    # kwargs > non-global default values in `generation_config` > `model.generation_config` > GenerationConfig()
+    # TODO (joao): per-model generation config classes.
+
+    using_model_generation_config = False
+    if generation_config is None:
+        # legacy: users may modify the model configuration to control generation. To trigger this legacy behavior,
+        # the following conditions must be met
+        # 1) the generation config must have been created from the model config (`_from_model_config` field);
+        # 2) the generation config must have seen no modification since its creation (the hash is the same);
+        # 3) there are non-default generation parameters in the model config.
+        # 4) the user must have set new generation parameters in the model config.
+        if (
+            self.generation_config._from_model_config  # 1)
+            and self.generation_config._original_object_hash == hash(self.generation_config)  # 2)
+            and len(self.config._get_non_default_generation_parameters()) > 0  # 3)
+        ):
+            new_generation_config = GenerationConfig.from_model_config(self.config)
+            if new_generation_config != self.generation_config:  # 4)
+                warnings.warn(
+                    "You have modified the pretrained model configuration to control generation. This is a"
+                    " deprecated strategy to control generation and will be removed in v5."
+                    " Please use and modify the model generation configuration (see"
+                    " https://huggingface.co/docs/transformers/generation_strategies#default-text-generation-configuration )",
+                    UserWarning,
+                )
+                self.generation_config = new_generation_config
+
+        generation_config = self.generation_config
+        using_model_generation_config = True
+
+        # Related to #40039: prior to this PR, models with sliding window attention were forced to have
+        # `cache_implementation="hybrid"` (the static sliding window cache). For these models, we now want to use
+        # the dynamic sliding window cache by default, so we UNSET `cache_implementation` if it is a default value.
+        # (if we're inside this branch, then it is because we're using default values from the Hub)
+        if generation_config.cache_implementation == "hybrid":
+            generation_config.cache_implementation = None
+
+    # `torch.export.export` usually raises an exception if it is called
+    # with ``strict=True``. deepcopy can only be processed if ``strict=False``.
+    generation_config = copy.deepcopy(generation_config)
+
+    if not using_model_generation_config:
+        # If `generation_config` is provided:
+        # - `use_model_defaults`: let's fallback ALL default values to the model's generation config
+        # - otherwise: legacy behavior, let's just make sure we have the tokens defined
+        model_base_version = version.parse(version.parse(self.generation_config.transformers_version).base_version)
+        if use_model_defaults is True or (
+            use_model_defaults is None and model_base_version >= version.parse("4.50.0")
+        ):
+            modified_values = {}
+            global_default_generation_config = GenerationConfig()
+            model_generation_config = self.generation_config
+            # we iterate over the model's generation config: it may hold custom keys, which we'll want to copy
+            for key, model_gen_config_value in model_generation_config.__dict__.items():
+                if key.startswith("_") or key == "transformers_version":  # metadata
+                    continue
+                # Don't set `cache_implementation = 'hybrid'` from the model defaults, see #40135
+                if key == "cache_implementation" and model_generation_config.cache_implementation == "hybrid":
+                    continue
+                global_default_value = getattr(global_default_generation_config, key, None)
+                custom_gen_config_value = getattr(generation_config, key, None)
+                if (
+                    custom_gen_config_value == global_default_value
+                    and model_gen_config_value != global_default_value
+                ):
+                    modified_values[key] = model_gen_config_value
+                    setattr(generation_config, key, model_gen_config_value)
+            # edge case: we may set `temperature=0.0` and `do_sample=False`, but the model defaults to
+            # `do_sample=True`
+            if generation_config.temperature == 0.0:
+                generation_config.do_sample = False
+            if use_model_defaults is None and len(modified_values) > 0:
+                logger.warning_once(
+                    f"`generation_config` default values have been modified to match model-specific defaults: "
+                    f"{modified_values}. If this is not desired, please set these values explicitly."
+                )
+        else:
+            if generation_config.bos_token_id is None:
+                generation_config.bos_token_id = self.generation_config.bos_token_id
+            if generation_config.eos_token_id is None:
+                generation_config.eos_token_id = self.generation_config.eos_token_id
+            if generation_config.pad_token_id is None:
+                generation_config.pad_token_id = self.generation_config.pad_token_id
+            if generation_config.decoder_start_token_id is None:
+                generation_config.decoder_start_token_id = self.generation_config.decoder_start_token_id
+
+    # Finally, apply any passed kwargs
+    model_kwargs = generation_config.update(**kwargs)
+    # And keep in model_kwargs variable output controls
+    output_attentions = generation_config.output_attentions
+    output_hidden_states = generation_config.output_hidden_states
+    model_kwargs.update({"output_attentions": output_attentions} if output_attentions else {})
+    model_kwargs.update({"output_hidden_states": output_hidden_states} if output_hidden_states else {})
+
+    return generation_config, model_kwargs

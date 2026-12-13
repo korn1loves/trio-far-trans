@@ -10,20 +10,22 @@ import time
 
 from ranker_artem import adapter as frozen, ranker, runtime as original
 from final_ranker_artem import checkpoints as cp, runtime as shared
-from . import data, environment
+from . import data, environment, generation
 
 
 METHOD = 'qwen3_4b_instruct_2507_latest_buy_reranker'
 MODEL = 'Qwen/Qwen3-4B-Instruct-2507'
 REVISION = 'cdbee75f17c01a7cc42f958dc650907174af0554'
-CONFIRMATION = 'RUN DEV100 MODEL E'
+CONFIRMATION = 'RUN DEV100 MODEL E V2'
 ROOT = Path(__file__).resolve().parents[1]
 
 
 def spec():
     value = original.read_json(Path(__file__).with_name('model_spec.json'))
     frozen.require(value['method'] == METHOD and value['model'] == MODEL and value['revision'] == REVISION
-                   and value['generation'] == original.GENERATION, 'Frozen E model settings changed')
+                   and value['generation'] == original.GENERATION
+                   and value['experiment_revision'] == generation.POLICY
+                   and value['generation_call_overrides'] == generation.CALL_OVERRIDES, 'Frozen E model settings changed')
     return value
 
 
@@ -38,6 +40,9 @@ def make_job(inputs, prompts, reference, source):
         frozen.require(all(u.startswith('SYNTHETIC-') for u in inputs.users), 'Synthetic users must be labelled')
     config = spec()
     details = {'method': METHOD, 'execution_kind': inputs.kind, 'model_spec': config,
+               'experiment_revision': generation.POLICY,
+               'comparison_decoding_matched': False,
+               'historical_c_decoding_audit': 'Archived completed-run log evidences sampling overrides; greedy is not established. See GENERATION_AUDIT.md. C results are unchanged.',
                'native_model_configuration_differences_from_c': shared.differences(config['c_native_model_config'], config['native_model_config']),
                'input_identity': inputs.candidate_identity,
                'users': list(inputs.users), 'ordered_candidate_sha256': frozen.candidate_list_hash(inputs.users, inputs.inputs),
@@ -64,7 +69,7 @@ def load_job(root):
 
 
 class LocalGeneratorE(original.LocalGenerator):
-    """Reuse C's seed/token budget/generate implementation with E-native metadata."""
+    """E v2 uses explicit generate kwargs; seed/template/budget/validation stay frozen."""
     def __init__(self):
         import torch
         import transformers
@@ -113,24 +118,55 @@ class LocalGeneratorE(original.LocalGenerator):
                          'native_non_thinking': True, 'context_limit': 8192, 'quantization': None, 'cpu_offloading': False,
                          'eval_mode': True, 'inference_mode': True, 'cudnn_deterministic': True,
                          'deterministic_algorithms_enforced': False,
+                         'generation_policy': generation.POLICY,
+                         'generation_call_kwargs': generation.CALL_OVERRIDES,
+                         'preview_resolved_generation_config': generation.preview(self.model, self.generation_config, native),
                          'hardware': {'platform': platform.platform(), 'python': platform.python_version(),
                                       'machine': platform.machine(), 'device': 'cuda', 'gpu_name': props.name,
                                       'gpu_total_memory_bytes': props.total_memory, 'compute_capability': list(torch.cuda.get_device_capability()),
                                       'cuda_version': torch.version.cuda}}
 
     def generate(self, prompt):
+        evidence = {'rendered_prompt': None, 'input_tokens': None, 'output_tokens': None,
+                    'seconds': None, 'model_generate_called': False,
+                    'peak_cuda_memory_allocated_bytes': None, 'peak_cuda_memory_reserved_bytes': None,
+                    'generation_call_kwargs': copy.deepcopy(generation.CALL_OVERRIDES),
+                    'generation_resolution_verified': False, 'generation_resolver_calls': 0}
+        started = None
         try:
-            result = super().generate(prompt)
-        except original.GenerationFailure as error:
-            if error.evidence.get('model_generate_called'):
-                error.evidence['peak_cuda_memory_reserved_bytes'] = self.torch.cuda.max_memory_reserved()
-                error.evidence['peak_cuda_memory_allocated_bytes'] = self.torch.cuda.max_memory_allocated()
-            raise
-        try:
-            result['peak_cuda_memory_reserved_bytes'] = self.torch.cuda.max_memory_reserved()
-        except RuntimeError as error:
-            raise original.GenerationFailure(f'RuntimeError measuring E reserved memory: {error}', result) from error
-        return result
+            rendered = self.tokenizer.apply_chat_template(
+                [{'role': 'user', 'content': prompt}], tokenize=False, add_generation_prompt=True, enable_thinking=False)
+            evidence['rendered_prompt'] = rendered
+            inputs = self.tokenizer(rendered, return_tensors='pt', add_special_tokens=False, truncation=False)
+            n = inputs['input_ids'].shape[1]
+            evidence['input_tokens'] = n
+            if n + 512 > 8192:
+                raise ValueError('Prompt plus 512 reserved output tokens exceeds 8192; candidates are never truncated')
+            inputs = inputs.to(self.device)
+            self._seed()
+            self.torch.cuda.synchronize()
+            self.torch.cuda.reset_peak_memory_stats()
+            native = spec()['native_generation_config']
+            evidence['pre_call_resolved_generation_config'] = generation.preview(self.model, self.generation_config, native)
+            started = time.perf_counter()
+            with generation.verify_actual_resolution(self.model, evidence, native), self.torch.inference_mode():
+                evidence['model_generate_called'] = True
+                outputs = self.model.generate(**inputs, generation_config=self.generation_config, **generation.CALL_OVERRIDES)
+            if not evidence['generation_resolution_verified']:
+                raise RuntimeError('model.generate bypassed the verified generation-config resolver; stop')
+            self.torch.cuda.synchronize()
+            evidence['seconds'] = time.perf_counter() - started
+            evidence['peak_cuda_memory_allocated_bytes'] = self.torch.cuda.max_memory_allocated()
+            evidence['peak_cuda_memory_reserved_bytes'] = self.torch.cuda.max_memory_reserved()
+            tokens = outputs[0, n:]
+            evidence['output_tokens'] = len(tokens)
+            frozen.require(n + len(tokens) <= 8192 and len(tokens) <= 512, 'Backend exceeded fixed generation budget')
+            return dict(evidence, text=self.tokenizer.decode(tokens, skip_special_tokens=True))
+        except (ValueError, RuntimeError, TimeoutError) as error:
+            if started is not None and evidence['seconds'] is None:
+                evidence['seconds'] = time.perf_counter() - started
+            self.torch.cuda.empty_cache()
+            raise original.GenerationFailure(f'{type(error).__name__}: {error}', evidence) from error
 
 
 def check_backend(job, metadata):
@@ -138,6 +174,8 @@ def check_backend(job, metadata):
         frozen.require(metadata.get('backend') == 'fake_test_not_model', 'Fake backend required for TEST ONLY')
         return
     config = job.reference['model_spec']
+    frozen.require(metadata.get('generation_policy') == generation.POLICY
+                   and metadata.get('generation_call_kwargs') == generation.CALL_OVERRIDES, 'E v2 call policy missing')
     for key, value in {'model': MODEL, 'model_revision': REVISION, 'tokenizer_revision': REVISION,
                        'resolved_model_revision': REVISION, 'chat_template_sha256': config['chat_template_sha256'],
                        'precision': 'float16', 'seed': 42, 'batch_size': 1, 'context_limit': 8192,
@@ -152,8 +190,9 @@ def check_backend(job, metadata):
 
 def initialize(job, directory):
     path = Path(directory)
-    frozen.require(path.name.startswith('dev100_e_') if job.data.kind == 'DEV E' else path.name.startswith('TEST_ONLY_E'),
-                   'Use a physically separate dev100_e_* run directory')
+    frozen.require((path.name.startswith('dev100_e_') and path.name.endswith('_v2'))
+                   if job.data.kind == 'DEV E' else path.name.startswith('TEST_ONLY_E'),
+                   'Use a fresh physically separate dev100_e_*_v2 run directory')
     return shared.initialize(job, path)
 
 
@@ -170,7 +209,8 @@ def inspect(job, directory):
     if job.data.kind == 'DEV E':
         frozen.require(frozen.sha256_file(Path(directory) / 'smoke/response.json') == report['synthetic_smoke']['response_sha256'],
                        'Synthetic smoke record changed')
-        cp.read_record(Path(directory) / 'smoke/response.json')
+        smoke_record = cp.read_record(Path(directory) / 'smoke/response.json')
+        generation.verify_evidence(smoke_record['generation'], job.reference['model_spec']['native_generation_config'])
     check_backend(job, report['backend_metadata'])
     frozen.require(state['backend_metadata'] == report['backend_metadata']
                    and state['backend_metadata_sha256'] == report['backend_metadata_sha256'], 'E persisted backend mismatch')
@@ -180,6 +220,9 @@ def inspect(job, directory):
     frozen.require([r['user_id'] for r in rows] == list(job.data.users), 'E rendered order mismatch')
     rendered = {r['user_id']: r for r in rows}
     records = shared.completed_records(job, directory, state, rendered)
+    if job.data.kind == 'DEV E':
+        for record in records.values():
+            generation.verify_evidence(record['generation'], job.reference['model_spec']['native_generation_config'])
     return state, report, records
 
 
@@ -285,6 +328,7 @@ def preflight(job, directory, store, backend, tokenized=None):
             publish(directory, store, state, cache, phase='synthetic_preflight')
         record = cp.read_record(smoke_dir / 'response.json')
         frozen.require(record['inference_error'] is None, 'Synthetic GPU smoke failed; stop without changing settings')
+        generation.verify_evidence(record['generation'], job.reference['model_spec']['native_generation_config'])
         expected = ranker.response_or_fallback(item, record['raw_response'])
         frozen.require(record['request']['prompt'] == prompt and all(record[k] == value for k, value in expected.items()),
                        'Synthetic smoke validation mismatch')

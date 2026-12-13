@@ -16,7 +16,9 @@ from . import data, runtime
 
 CHECKPOINT = '9e9e48f518eb4a9e7bb4eca05d705813dddd3835'
 OWN = ('__init__.py', 'data.py', 'runtime.py', 'environment.py', 'evaluate.py', 'bundle.py',
-       'test_e.py', 'model_spec.json', 'requirements-colab.txt', 'Colab_E.ipynb', 'README.md')
+       'generation.py', 'history.py', 'test_e.py', 'test_generation.py', 'model_spec.json',
+       'transformers_4576_resolver.txt', 'GENERATION_AUDIT.md', 'v1_smoke_user_report.json',
+       'requirements-colab.txt', 'Colab_E_v2.ipynb', 'README.md')
 DEPENDENCIES = ('ranker_artem/adapter.py', 'ranker_artem/ranker.py', 'ranker_artem/runtime.py', 'starter/starter.py',
                 'final_ranker_artem/__init__.py', 'final_ranker_artem/adapter.py', 'final_ranker_artem/validate.py',
                 'final_ranker_artem/runtime.py', 'final_ranker_artem/checkpoints.py')
@@ -64,6 +66,7 @@ def verify_files(files):
     frozen.require(job.manifest['experiment'] == prepared['experiment'] and job.digest == prepared['experiment_sha256']
                    and shared.jsonl_bytes(shared.prompt_records(job)) == files['prepared/prompts.jsonl'], 'E golden prompt/preparation mismatch')
     return {'verified': True, 'members': len(files), 'source_commit': source['implementation_commit'],
+            'generation_policy': runtime.generation.POLICY,
             'model': runtime.MODEL, 'revision': runtime.REVISION, 'users': len(inputs.users), 'prompts': len(prompts),
             'matched_unrendered_prompts': 100, 'candidate_sha256': data.CANDIDATE_HASH,
             'experiment_sha256': job.digest, 'prompts_sha256': data.sha(files['prepared/prompts.jsonl']),
@@ -123,7 +126,7 @@ def build(c_archive, data_dir, output_dir, zip_path, notebook_path, invocation):
     with zipfile.ZipFile(zip_path, 'x', compression=zipfile.ZIP_DEFLATED) as archive:
         for name in sorted(files):
             archive.write(output_dir / name, arcname=name)
-    notebook_path.write_bytes(files['dev_model_e_artem/Colab_E.ipynb'])
+    notebook_path.write_bytes(files['dev_model_e_artem/Colab_E_v2.ipynb'])
     return dict(verify(zip_path), staging_directory=str(output_dir), notebook_path=str(notebook_path),
                 notebook_sha256=frozen.sha256_file(notebook_path))
 

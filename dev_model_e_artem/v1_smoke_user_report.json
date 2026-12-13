@@ -1,0 +1,15 @@
+{
+  "status": "HISTORICAL V1 DIAGNOSTIC / USER-REPORTED, NOT INDEPENDENTLY VERIFIED LOCALLY",
+  "source": "User's Stage 3A hotfix report; raw Colab/Drive files are not accessible from the local Mac",
+  "dev100_inference_started": false,
+  "gpu": "Tesla T4", "precision": "float16", "transformers": "4.57.6",
+  "max_dev100_input_tokens": 3223, "context_overflow_users": 0,
+  "synthetic_smoke": {
+    "input_tokens": 7654, "output_tokens": 122, "valid_output": true,
+    "generation_seconds": 19.289,
+    "peak_allocated_bytes": 9848097280, "peak_reserved_bytes": 10263461888
+  },
+  "warning": "generation_config default values have been modified to match model-specific defaults: {'do_sample': True, 'temperature': 0.7, 'top_p': 0.8}",
+  "interpretation": "Memory/validity diagnostic only. This smoke does not establish greedy decoding and cannot satisfy v2 preflight.",
+  "preservation": "Do not overwrite /content/dev100_e_run or the existing dev100_e_checkpoints Drive store. The v2 notebook captures any visible raw v1 evidence into a separate checksummed diagnostic ZIP."
+}

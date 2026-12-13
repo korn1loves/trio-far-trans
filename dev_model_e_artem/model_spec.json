@@ -2,6 +2,14 @@
   "method": "qwen3_4b_instruct_2507_latest_buy_reranker",
   "model": "Qwen/Qwen3-4B-Instruct-2507",
   "revision": "cdbee75f17c01a7cc42f958dc650907174af0554",
+  "experiment_revision": "v2-explicit-generation-call-overrides",
+  "c_reference_config_interpretation": "Archived C effective_generation_config is a pre-resolution stored object. Its completed-run log evidences sampling/BOS overrides; do not infer actual historical greedy decoding or BOS from the stored object. See GENERATION_AUDIT.md.",
+  "generation_call_overrides": {
+    "use_model_defaults": false, "do_sample": false, "temperature": 1.0,
+    "top_p": 1.0, "top_k": 0, "num_beams": 1,
+    "num_return_sequences": 1, "max_new_tokens": 512,
+    "use_cache": true, "repetition_penalty": 1.0
+  },
   "resolution_source": "https://huggingface.co/api/models/Qwen/Qwen3-4B-Instruct-2507",
   "metadata_source_prefix": "https://huggingface.co/Qwen/Qwen3-4B-Instruct-2507/resolve/cdbee75f17c01a7cc42f958dc650907174af0554/",
   "metadata_file_sha256": {
