@@ -83,3 +83,113 @@ commit, UTC creation time and acceptance results. Its historical exclusion count
 cover only pre-cutoff rows, unlike the evaluator's whole-source counts. Manifest
 does not hash itself; its byte hash and the ZIP hash are returned by verification.
 Full source files stay local: only past-only candidate features are shared.
+
+## Stage 3 — official C runtime and Colab T4 bundle
+
+The accepted Stage 2 handoff is immutable. Stage 3 reads its six files directly;
+it never invokes `load_past`, `load_official`, the evaluator, baseline metrics,
+or any transaction loader. No dataset is required in Colab. `runtime.py` reuses
+the original C prompt, Candidate/RankerInput, LocalGenerator, strict native-JSON
+validator and `response_or_fallback`. The frozen method is unchanged.
+
+### Build locally, after committing source
+
+```bash
+FINAL_GSB_INTEGRATION=1 PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest \
+  final_ranker_artem.test_final final_ranker_artem.test_runtime -v
+
+python3 -B -m final_ranker_artem.bundle build \
+  --candidate-dir "$HOME/Project/final_gsb_artem/sergey_candidates" \
+  --candidate-archive "$HOME/Project/final_gsb_artem/Artem_GSB433_Canonical_Candidates.zip" \
+  --c-archive "$HOME/Project/session3_inputs/Trio_Artem_Qwen3_results_COMPLETE.zip" \
+  --output-dir "$HOME/Project/final_gsb_artem/colab_t4_bundle" \
+  --zip-path "$HOME/Project/final_gsb_artem/Artem_GSB433_Colab_T4_Bundle.zip" \
+  --notebook-path "$HOME/Project/final_gsb_artem/Artem_GSB433_Colab_T4.ipynb"
+
+python3 -B -m final_ranker_artem.bundle verify \
+  --zip-path "$HOME/Project/final_gsb_artem/Artem_GSB433_Colab_T4_Bundle.zip"
+```
+
+Build destinations must be fresh. The bundle contains committed source and
+frozen dependencies, unchanged candidates, all 433 exact prompts, preparation
+manifest, full archived effective generation configuration, notebook and pinned
+requirements. It contains no transactions, evaluation truth, reference predictions,
+weights, credentials or development result archive. Settings are extracted from
+the checksummed completed C archive; all 100 archived prompts are golden-tested.
+Full source hashes and the exact implementation commit bind preparation/resume.
+
+### Colab execution — later, explicitly initiated
+
+1. Upload the ZIP to `MyDrive/final_gsb_artem/` and open the separate notebook.
+2. Select a Tesla T4 GPU. Run numbered cells 1–3; enter the external ZIP SHA-256
+   in cell 2. Bundle contents are checked before importing them.
+3. Cell 4 prints environment differences/blockers. Recorded Python is 3.13.16,
+   torch 2.14.1+cu130, CUDA runtime 13.0; remaining pins are in requirements.
+   Python patch/host differences are reported. Packages and GPU/CUDA configuration
+   must match. No automatic torch/CUDA replacement is attempted. If the recorded
+   build is unavailable or incompatible with Colab's driver, stop and report it.
+   Availability of a suitable recorded wheel has not been verified locally.
+4. With a matching torch build, optionally set `INSTALL_PINNED_PACKAGES=True` in
+   cell 4. The dry run must succeed. Restart after replacing already imported
+   libraries. Do not silently downgrade CUDA or select another wheel/backend.
+5. Cell 5 reuses the pinned cache offline, or explicitly enable
+   `DOWNLOAD_PINNED_MODEL=True` for the first download on Colab. Model/tokenizer:
+   `Qwen/Qwen3-1.7B`, revision `70d244cc86ccca08cf5af4e1e306ecf908b1ad5e`.
+6. Cells 6–7 restore/initialize local state, inspect uncertain requests, load the
+   unchanged backend with explicit `torch.float16`, and perform token/memory
+   preflight. There is no `generate()` call. All 433 prompts are rendered/tokenized;
+   one forward-only longest-fitting prompt measures prefill/KV memory. Decoding
+   memory remains unmeasured. Context overflow never shortens a prompt.
+7. **Cell 8 is the sole inference gate.** Manually change the empty confirmation
+   string to `RUN OFFICIAL GSB433 C`. The delivered Run-all settings stop before
+   inference. No separate official-user pilot is run. Seed 42, batch 1, non-thinking,
+   greedy, one beam/sequence, 512 new tokens, 8192 total context, no quantization,
+   truncation, regeneration or ID repair. Full effective defaults must match C.
+8. Cells 9–11 document resume, validate one-method 4,330-row predictions without
+   labels, and create a checksum-verified results ZIP on Drive.
+
+### Checkpoint and interruption rules
+
+- Local execution uses `/content/gsb433_c_run`, outside extracted source. Keep
+  Drive snapshots and local execution directories separate. Local fsync/atomic
+  replacement and an OS flock protect records. A persistent exclusive-mkdir
+  writer lock prevents a second cooperating notebook from using the store.
+- Every attempt is recorded before generation and published to Drive before
+  `generate()` can begin. Each terminal raw response, validation result, served
+  Top-10, error/fallback reason and measurements are checksummed and persisted.
+- Drive storage uses content-addressed blobs, read-back hashes, immutable snapshot
+  inventories and last-written completion markers. Unchanged verified blobs are
+  shared across snapshots. Restore rehashes every referenced blob. The immutable
+  ledger cannot roll back; a stale local copy must restore latest to a fresh path.
+- Completed responses, including fallbacks, are never regenerated. An attempt
+  without a durable response is **uncertain**: stop and preserve evidence. There
+  is no automatic retry and no fabricated fallback/completion for infrastructure
+  interruption. Recoverable errors actually returned by generation use the frozen
+  inference-error fallback. A backend RuntimeError stops further users after that
+  one recorded fallback; global startup, environment, disk and GPU failures cannot
+  produce a mass-fallback submission.
+- Incomplete snapshots, corrupted files, changed job/source/settings/prompts,
+  backend metadata changes and stale locks block resume. Full backend metadata
+  must match within a run, including host fields; a new VM may therefore block.
+- After disconnect, repeat cells 1–7, then explicitly initiate cell 8 again. On a
+  new VM cell 6 restores latest complete evidence. Never select an older snapshot,
+  delete attempts, merge runs, or retry uncertain requests. For a stale Drive lock,
+  first stop the old VM, preserve `WRITER_LOCK/owner.json`, then manually remove
+  that stale lock directory. This does not resolve an uncertain model attempt.
+- Real Drive/FUSE fsync, read-back visibility and exclusive-mkdir behavior are
+  unverified until Colab. They must work before proceeding; failed persistence
+  stops processing. A physical storage-provider outage cannot be guaranteed away.
+
+### Output provenance and timing
+
+Only a fully terminal 433-user run publishes the one-method predictions and
+final manifest/inventory. Keep prompts, rendered prompts, raw/served responses,
+attempts, invocation logs, environment reports, fallback/error summary, run state,
+configuration and all source/bundle hashes. No official score is computed.
+
+Model loading, summed original generation times, active invocation wall time and
+elapsed wall time including resume gaps are labelled separately. Offline preparation,
+preflight and final results-ZIP creation are outside inference timing. Cached replay
+is not new generation. Failed requests retain available evidence rather than invented
+token/time values. Synthetic tests use `TEST ONLY` state, synthetic IDs and a
+`TEST ONLY::` method label; they cannot be resumed as official jobs.

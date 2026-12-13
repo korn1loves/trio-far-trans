@@ -1,0 +1,8 @@
+# Recorded completed C environment. Verify driver/Python/wheel compatibility first.
+# No automatic CUDA/PyTorch replacement. Notebook checks installed torch before pip.
+torch==2.14.1+cu130
+transformers==4.57.6
+tokenizers==0.22.2
+huggingface-hub==0.36.2
+safetensors==0.8.0
+numpy==2.4.6
