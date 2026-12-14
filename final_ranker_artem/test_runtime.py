@@ -16,7 +16,7 @@ from unittest.mock import patch
 import zipfile
 
 from ranker_artem import adapter as frozen, ranker, runtime as original
-from . import adapter, bundle, checkpoints as cp, runtime
+from . import adapter, bundle, checkpoints as cp, runtime, sampling
 
 
 def synthetic_job(count=3):
@@ -445,6 +445,14 @@ class AcceptedArtifactContracts(unittest.TestCase):
         data = runtime.load_candidates(self.candidates)
         job = runtime.make_job(data, self.reference, {}, self.golden)
         metadata = copy.deepcopy(self.reference['backend_metadata'])
+        supplied = metadata['effective_generation_config']
+        actual = sampling.expected_resolved(supplied)
+        metadata.update(historical_supplied_generation_config=supplied,
+                        effective_generation_config=copy.deepcopy(actual),
+                        historical_call_resolved_preview=copy.deepcopy(actual),
+                        generation_policy=sampling.POLICY, generation_call_kwargs=copy.deepcopy(sampling.CALL_OVERRIDES),
+                        historical_sampling_audit=copy.deepcopy(sampling.AUDIT),
+                        native_generation_config=copy.deepcopy(sampling.NATIVE_EXPECTED))
         metadata['hardware']['platform'] = 'SYNTHETIC different kernel'
         diff = runtime.check_backend(job, metadata)
         self.assertIn('hardware.platform', diff)

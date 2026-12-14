@@ -193,3 +193,34 @@ preflight and final results-ZIP creation are outside inference timing. Cached re
 is not new generation. Failed requests retain available evidence rather than invented
 token/time values. Synthetic tests use `TEST ONLY` state, synthetic IDs and a
 `TEST ONLY::` method label; they cannot be resumed as official jobs.
+
+## Stage 3 v2 — audited historical sampling (replaces the v1 run instructions)
+
+The archived C source and completed GPU log support sampling via Transformers
+4.57.6 model-default overrides, not verified historical greedy. Historical
+scores, archived supplied config, candidate inputs, prompts, fallback, seed and
+model revision are unchanged. `sampling.py` reconstructs the resolved policy:
+`do_sample=True`, `temperature=0.6`, `top_p=0.95`, `top_k=0`, one beam, one
+sequence, 512 output tokens, BOS 151643, EOS [151645,151643], PAD 151643.
+The original per-request seed reset is retained. The official backend validates
+that both the legacy call preview and explicit call preview resolve to the
+same complete configuration. A scoped guard verifies the actual resolver inside
+each model generation, and cached responses/final outputs require this evidence.
+The archived C has no per-request resolved-config trace; this is a reconstruction
+supported by logs and the resolver, not proof of every historical call.
+
+Use the existing Stage 3 build command above but choose fresh destinations:
+`colab_t4_bundle_v2`, `Artem_GSB433_Colab_T4_Bundle_v2.zip`, and
+`Artem_GSB433_Colab_T4_v2.ipynb`. Run the additional `test_sampling` module.
+The old v1 ZIP and results remain immutable. The new bundle binds source,
+settings and experiment identity; it uses separate `official_c_checkpoints_v2`
+and `Artem_GSB433_C_RESULTS_v2.zip` on Drive. Existing pinned C HF cache may be
+reused. The old-call resolver preview may emit the historical warning once;
+this is a no-generation check. Actual generation explicitly disables defaults.
+
+Cell 8 is still gated; after team confirmation and successful preflight enter
+exactly `RUN OFFICIAL GSB433 C SAMPLING`. No official labels, scores, pilots or
+parameter tuning are allowed before submission of the frozen official method.
+A policy mismatch fails closed with an unresolved durable attempt, not a
+fabricated fallback. The original inference-error/fallback handling applies
+only to actual documented inference failures. No retry of uncertain attempts.

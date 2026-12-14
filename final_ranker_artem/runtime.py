@@ -1,7 +1,7 @@
 """Artifact-only official C preparation and gated sequential inference.
 
 Preparation uses only the standard library. The sole real model backend is the
-unchanged development LocalGenerator, constructed explicitly in Colab later.
+development LocalGenerator with the audited official sampling adapter, loaded in Colab.
 """
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ import time
 import uuid
 
 from ranker_artem import adapter as frozen, ranker, runtime as original
-from . import adapter, checkpoints as cp, validate
+from . import adapter, checkpoints as cp, validate, sampling
 
 
 STAGE2_COMMIT = '47d6fc2f92c8987642e64275421a835de7f866d8'
@@ -29,12 +29,14 @@ CANDIDATE_MANIFEST_SHA256 = 'f5c1218431f7e41d00491d0b8182e5d6e3184b3fff1ae223c0e
 HISTORICAL_INPUT_SHA256 = '914ef83415f8e9dcc43477b550baf71728dfa5a20e72d8591749dfeee73c2807'
 REFERENCE_SHA256 = '99ee1e353854e24e7ed9f768a64f375570e531a408d35bbc747bbf99ae5e7083'
 FROZEN_RUNTIME_SHA256 = '96493d34c465f0c88a64e7c284edad2fd645a371ded6dea60aab2eaee2283895'
-CONFIRMATION = 'RUN OFFICIAL GSB433 C'
+CONFIRMATION = 'RUN OFFICIAL GSB433 C SAMPLING'
 PREPARED_FILES = ('prompts.jsonl', 'preparation_manifest.json', 'frozen_config.json')
 MODEL_SETTINGS = {'method': ranker.METHOD_C, 'model': original.MODEL_ID,
                   'model_revision': original.REVISION, 'tokenizer_revision': original.REVISION,
                   'precision': 'float16', 'seed': 42, 'batch_size': 1, 'enable_thinking': False,
-                  'context_limit': 8192, 'generation': original.GENERATION,
+                  'context_limit': 8192, 'generation': sampling.GENERATION,
+                  'generation_policy': sampling.POLICY, 'generation_call_kwargs': sampling.CALL_OVERRIDES,
+                  'historical_sampling_audit': sampling.AUDIT,
                   'quantization': None, 'prompt_truncation': False,
                   'validation': 'native JSON array of ten unique original candidate ISIN strings',
                   'fallback': 'canonical latest-buy first ten; no regeneration or ID repair'}
@@ -211,11 +213,21 @@ def check_backend(job, metadata):
     expected = job.reference['backend_metadata']
     keys = ('backend', 'model', 'model_revision', 'resolved_model_revision', 'tokenizer_revision',
             'tokenizer_class', 'chat_template_sha256', 'precision', 'seed', 'enable_thinking',
-            'batch_size', 'context_limit', 'effective_generation_config', 'eval_mode', 'inference_mode',
+            'batch_size', 'context_limit', 'eval_mode', 'inference_mode',
             'cudnn_deterministic', 'deterministic_algorithms_enforced', 'torch_version',
             'transformers_version', 'optional_dependency_versions')
     for key in keys:
         adapter.require(metadata.get(key) == expected[key], f'Frozen backend incompatibility: {key}')
+    supplied = expected['effective_generation_config']
+    actual = sampling.expected_resolved(supplied)
+    adapter.require(metadata.get('historical_supplied_generation_config') == supplied, 'Historical supplied configuration mismatch')
+    adapter.require(metadata.get('effective_generation_config') == actual, 'Frozen backend incompatibility: effective_generation_config')
+    adapter.require(metadata.get('historical_call_resolved_preview') == actual, 'Historical resolver preview mismatch')
+    adapter.require(metadata.get('generation_policy') == sampling.POLICY
+                    and metadata.get('generation_call_kwargs') == sampling.CALL_OVERRIDES
+                    and metadata.get('historical_sampling_audit') == sampling.AUDIT, 'Sampling policy evidence mismatch')
+    for key, value in sampling.NATIVE_EXPECTED.items():
+        adapter.require(metadata.get('native_generation_config', {}).get(key) == value, f'Native generation configuration mismatch: {key}')
     for key in ('device', 'gpu_name', 'cuda_version', 'compute_capability'):
         adapter.require(metadata['hardware'][key] == expected['hardware'][key], f'GPU/runtime incompatibility: {key}')
     return differences(expected, metadata)
@@ -225,12 +237,15 @@ def load_backend(job, report_path):
     report = environment_report(job.reference)
     cp.atomic_json(report_path, report)
     adapter.require(not report['blockers'], 'Environment blockers; inspect environment_check.json before loading model')
-    backend = original.LocalGenerator(device='cuda', precision='float16', allow_download=False)
+    backend = sampling.HistoricalSamplingGenerator(
+        historical_supplied=job.reference['backend_metadata']['effective_generation_config'],
+        device='cuda', precision='float16', allow_download=False)
     diff = differences(job.reference['backend_metadata'], backend.metadata)
     cp.atomic_json(report_path, dict(report, backend_metadata=backend.metadata, development_differences=diff))
     check_backend(job, backend.metadata)
     adapter.require(all(not p.is_floating_point() or p.dtype == backend.torch.float16 for p in backend.model.parameters()),
                     'Model parameters are not explicitly FP16')
+    adapter.require(all(p.device.type == 'cuda' for p in backend.model.parameters()), 'CPU offloading is forbidden')
     adapter.require(not getattr(backend.model, 'is_loaded_in_4bit', False)
                     and not getattr(backend.model, 'is_loaded_in_8bit', False)
                     and getattr(backend.model.config, 'quantization_config', None) is None, 'Quantization is forbidden')
@@ -397,6 +412,9 @@ def completed_records(job, directory, state, rendered):
                         'Response identity mismatch')
         result = ranker.response_or_fallback(job.data.inputs[uid], record['raw_response'], inference_error=record['inference_error'])
         adapter.require(all(record[k] == v for k, v in result.items()), 'Served validation/fallback mismatch')
+        if job.data.kind == 'OFFICIAL':
+            sampling.verify_evidence(record['generation'], sampling.expected_resolved(
+                job.reference['backend_metadata']['effective_generation_config']), inference_error=record['inference_error'])
         if record['inference_error'] is None:
             original.validate_generation(record['generation'], job.data.kind == 'TEST ONLY')
             adapter.require(record['raw_response'] == record['generation']['text'], 'Raw response/evidence mismatch')
@@ -459,6 +477,11 @@ def verify_final(job, directory):
                        ('invalid_response_count', sum(r['fallback'] and r['inference_error'] is None for r in ordered)),
                        ('inference_error_count', sum(r['inference_error'] is not None for r in ordered))):
         adapter.require(summary[key] == value, f'Final summary mismatch: {key}')
+    if job.data.kind == 'OFFICIAL':
+        calls = sum(r['generation'].get('model_generate_called') is True for r in ordered)
+        verified = sum(r['generation'].get('generation_resolution_verified') is True for r in ordered)
+        adapter.require(summary['actual_model_calls'] == calls == verified
+                        == summary['sampling_verified_model_calls'], 'Final sampling evidence counts mismatch')
     manifest = original.read_json(Path(directory) / 'experiment_manifest.json')
     adapter.require(manifest['run_state'] == state and manifest['experiment'] == job.manifest
                     and manifest['preflight'] == report and state['summary'] == summary, 'Final manifest mismatch')
@@ -488,6 +511,7 @@ def finalize(job, directory, state, records):
                'failures': [{'user_id': r['request']['user_id'], 'inference_error': r['inference_error'],
                              'failure_reason': r['failure_reason']} for r in ordered if r['fallback']],
                'actual_model_calls': 0 if job.data.kind == 'TEST ONLY' else sum(r['generation'].get('model_generate_called', False) for r in ordered),
+               'sampling_verified_model_calls': sum(r['generation'].get('generation_resolution_verified') is True for r in ordered),
                'summed_generation_seconds': sum(r['generation'].get('seconds') or 0 for r in ordered),
                'generation_timing_missing_users': sum(r['generation'].get('seconds') is None for r in ordered),
                'input_tokens': sum(r['generation'].get('input_tokens') or 0 for r in ordered),
@@ -542,7 +566,7 @@ def execute(job, directory, snapshot_root, *, backend=None, confirmation=None, i
                     adapter.require(job.data.kind == 'OFFICIAL', 'Synthetic execution needs an injected fake generator')
                     backend = load_backend(job, directory / 'environment_check.json')
                 if job.data.kind == 'OFFICIAL':
-                    adapter.require(isinstance(backend, original.LocalGenerator), 'Official execution requires the frozen LocalGenerator')
+                    adapter.require(isinstance(backend, sampling.HistoricalSamplingGenerator), 'Official execution requires the audited historical-sampling generator')
                 diff = check_backend(job, backend.metadata)
                 adapter.require(backend.metadata == report['backend_metadata'], 'Resume/preflight backend changed')
                 if state['backend_metadata'] is not None:
@@ -571,6 +595,9 @@ def execute(job, directory, snapshot_root, *, backend=None, confirmation=None, i
                     cp.publish_locked(directory, snapshot_root, snapshot_cache)
                     record = original.completed_record(request, job.data.inputs[uid], backend,
                                                        state['backend_metadata_sha256'], job.data.kind == 'TEST ONLY')
+                    if job.data.kind == 'OFFICIAL':
+                        sampling.verify_evidence(record['generation'], sampling.expected_resolved(
+                            job.reference['backend_metadata']['effective_generation_config']), inference_error=record['inference_error'])
                     cp.write_record(record_path(directory, 'responses', uid), record)
                     records[uid] = record
                     state['completed_users'] = len(records)

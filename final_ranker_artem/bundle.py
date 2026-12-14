@@ -16,6 +16,8 @@ from . import adapter, runtime, checkpoints as cp
 C_ARCHIVE_SHA256 = '24a41835a3c6060a4f3426cd7fe8938a51573ce894da1bc183cb098cb931e2a7'
 SOURCE_FILES = (*adapter.IMPLEMENTATION_FILES, 'ranker_artem/runtime.py',
                 'final_ranker_artem/runtime.py', 'final_ranker_artem/checkpoints.py',
+                'final_ranker_artem/sampling.py', 'final_ranker_artem/test_sampling.py',
+                'final_ranker_artem/transformers_4576_resolver.txt',
                 'final_ranker_artem/bundle.py', 'final_ranker_artem/test_runtime.py',
                 'final_ranker_artem/requirements-colab.txt', 'final_ranker_artem/Colab_T4.ipynb')
 EXPECTED_MEMBERS = {*SOURCE_FILES, *(f'candidates/{n}' for n in adapter.HANDOFF_FILES),
