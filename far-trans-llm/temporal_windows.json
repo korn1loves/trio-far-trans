@@ -1,0 +1,61 @@
+{
+  "schema_version": 1,
+  "analysis": "retrospective development temporal robustness",
+  "horizon_days": 30,
+  "candidate_count": 50,
+  "k": 10,
+  "half_life_days": 180,
+  "methods": {
+    "A": "latest_buy_top10",
+    "B": {
+      "F": 0.45,
+      "R": 0.45,
+      "P": 0.1
+    },
+    "B1": {
+      "F": 1.0,
+      "R": 0.0,
+      "P": 0.0
+    },
+    "B2": {
+      "F": 0.0,
+      "R": 1.0,
+      "P": 0.0
+    },
+    "B3": {
+      "F": 0.5,
+      "R": 0.5,
+      "P": 0.0
+    }
+  },
+  "bootstrap": {
+    "replicates": 20000,
+    "seed": 2027,
+    "confidence": 0.95,
+    "quantiles": "linear",
+    "new_window_rng": "numpy PCG64 batched, shared user indices per cohort",
+    "dev100_parity_rng": "stdlib random.Random(2027), exact archive interval checks"
+  },
+  "windows": [
+    {
+      "id": "W1",
+      "cutoff": "2020-06-01",
+      "end_exclusive": "2020-07-01"
+    },
+    {
+      "id": "W2",
+      "cutoff": "2020-09-01",
+      "end_exclusive": "2020-10-01"
+    },
+    {
+      "id": "W3",
+      "cutoff": "2020-12-01",
+      "end_exclusive": "2020-12-31"
+    },
+    {
+      "id": "W4",
+      "cutoff": "2021-03-01",
+      "end_exclusive": "2021-03-31"
+    }
+  ]
+}
